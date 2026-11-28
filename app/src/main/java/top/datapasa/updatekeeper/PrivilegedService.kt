@@ -61,6 +61,24 @@ class PrivilegedService : IControlService.Stub() {
             .put("play", packageState(PLAY))
             .put("factory", packageState(FACTORY))
             .put("ota", run(arrayOf("settings", "get", "global", OTA_KEY)).trim())
+            .put("mainline", mainlineInfo())
+    }
+
+    private fun mainlineInfo(): JSONObject {
+        fun read(vararg command: String): String =
+            try { run(arrayOf(*command)).trim() } catch (_: Exception) { "" }
+        val sessions = try {
+            val output = run(arrayOf("pm", "list", "staged-sessions", "--only-ready")).trim()
+            when {
+                output.isEmpty() -> "Не обнаружены"
+                output.lineSequence().any { it.contains("sessionId", ignoreCase = true) } -> "Внимание: есть подготовленные системные сессии"
+                else -> "Не удалось определить"
+            }
+        } catch (_: Exception) { "Недоступно" }
+        return JSONObject().put("sessions", sessions)
+            .put("reason", read("getprop", "sys.boot.reason").ifBlank {
+                read("getprop", "ro.boot.bootreason")
+            }.ifBlank { "Недоступно" })
     }
 
     private fun packageState(packageId: String): String {

@@ -2,6 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="moe.shizuku.manager.permission.API"/>
     <queries>
+        <package android:name="com.google.android.modulemetadata"/>
         <package android:name="moe.shizuku.privileged.api"/>
     </queries>
     <application

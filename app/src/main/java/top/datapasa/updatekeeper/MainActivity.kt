@@ -43,7 +43,9 @@ import rikka.shizuku.Shizuku
 private data class Values(
     val play: String = "unknown",
     val factory: String = "unknown",
-    val ota: String = "unknown"
+    val ota: String = "unknown",
+    val sessions: String = "Не проверено",
+    val reason: String = "Не определена"
 )
 
 class MainActivity : ComponentActivity() {
@@ -61,7 +63,7 @@ class MainActivity : ComponentActivity() {
         Shizuku.UserServiceArgs(ComponentName(packageName, PrivilegedService::class.java.name))
             .daemon(false)
             .processNameSuffix("updatekeeper")
-            .version(1)
+            .version(2)
             .debuggable(false)
     }
 
@@ -122,7 +124,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (privileged == null) checkConnection(false)
+        checkConnection(false)
     }
 
     private fun disconnected(reason: String) {
@@ -180,7 +182,9 @@ class MainActivity : ComponentActivity() {
                     values = Values(
                         play = json.getString("play"),
                         factory = json.getString("factory"),
-                        ota = json.getString("ota")
+                        ota = json.getString("ota"),
+                        sessions = json.optJSONObject("mainline")?.optString("sessions") ?: "Не проверено",
+                        reason = json.optJSONObject("mainline")?.optString("reason") ?: "Не определена"
                     )
                 }
                 val error = json.optString("error", "")
@@ -281,6 +285,7 @@ private fun Content(
                 "ota_on",
                 "ota_off"
             )
+            MainlineInfo(values)
             HorizontalDivider()
             Button(
                 onClick = { onAsk("restrict") },
@@ -362,6 +367,35 @@ private fun SettingToggle(
                 },
                 enabled = enabled && !missing && state != "unknown"
             )
+        }
+    }
+}
+
+@Composable
+private fun MainlineInfo(values: Values) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var uptime by androidx.compose.runtime.remember { mutableStateOf(android.os.SystemClock.elapsedRealtime()) }
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        while (true) {
+            uptime = android.os.SystemClock.elapsedRealtime()
+            kotlinx.coroutines.delay(60000)
+        }
+    }
+    val boot = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(System.currentTimeMillis() - uptime))
+    val version = try {
+        context.packageManager.getPackageInfo("com.google.android.modulemetadata", 0).versionName.orEmpty()
+    } catch (_: Exception) { "" }
+    val date = Regex("""\b\d{4}-\d{2}-\d{2}\b""").find(version)?.value ?: "Не определена"
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Google Play System Update (Mainline)", style = MaterialTheme.typography.titleMedium)
+            Text("Дата по метаданным: $date")
+            Text("Версия метаданных: ${version.ifBlank { "Недоступна" }}")
+            Text("Готовые системные сессии: ${values.sessions}")
+            Text("Последняя загрузка (расчёт): $boot")
+            Text("Время работы: ${uptime / 86400000} д. ${uptime / 3600000 % 24} ч. ${uptime / 60000 % 60} мин.")
+            Text("Причина загрузки: ${values.reason}")
+            Text("Готовые сессии могут относиться не только к Mainline. Их отсутствие не гарантирует отсутствие будущих обновлений.", style = MaterialTheme.typography.bodySmall)
         }
     }
 }
