@@ -32,11 +32,27 @@ jobs:
           gradle-version: '8.13'
       - name: Assemble installable debug APK
         run: gradle :app:assembleDebug --no-daemon --stacktrace
+      - name: Sign APK with permanent key
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          KEYSTORE_B64: ${{ secrets.UPDATEKEEPER_KEYSTORE }}
+          KEYSTORE_PASSWORD: ${{ secrets.UPDATEKEEPER_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$KEYSTORE_B64" && test -n "$KEYSTORE_PASSWORD" || { echo "::error::Permanent signing secrets are missing"; exit 1; }
+          umask 077
+          KEYSTORE=$(mktemp)
+          trap 'rm -f "$KEYSTORE"' EXIT
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE"
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SIGNER="$SDK_ROOT/build-tools/36.0.0/apksigner"
+          "$SIGNER" sign --ks "$KEYSTORE" --ks-key-alias updatekeeper --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEYSTORE_PASSWORD --out UpdateKeeper.apk app/build/outputs/apk/debug/app-debug.apk
+          "$SIGNER" verify --verbose --print-certs UpdateKeeper.apk
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: UpdateKeeper-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'UpdateKeeper.apk' || 'app/build/outputs/apk/debug/app-debug.apk' }}
           if-no-files-found: error
           retention-days: 30
       - name: Publish APK to GitHub Releases
@@ -44,6 +60,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk UpdateKeeper.apk
           TAG="build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
-          gh release create "$TAG" UpdateKeeper.apk --target "$GITHUB_SHA" --title "UpdateKeeper build ${GITHUB_RUN_NUMBER}" --notes "Debug-signed APK. Signing key may differ between builds." --latest
+          gh release create "$TAG" UpdateKeeper.apk --target "$GITHUB_SHA" --title "UpdateKeeper build ${GITHUB_RUN_NUMBER}" --notes "APK signed with the permanent UpdateKeeper key." --latest
