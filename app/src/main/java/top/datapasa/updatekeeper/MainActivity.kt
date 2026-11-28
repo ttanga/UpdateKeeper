@@ -62,7 +62,7 @@ class MainActivity : ComponentActivity() {
             .daemon(false)
             .processNameSuffix("updatekeeper")
             .version(1)
-            .debuggable(BuildConfig.DEBUG)
+            .debuggable(false)
     }
 
     private val serviceConnection = object : ServiceConnection {
