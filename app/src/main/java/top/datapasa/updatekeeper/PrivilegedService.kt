@@ -107,7 +107,9 @@ class PrivilegedService : IControlService.Stub() {
         return result.toString()
     }
 
-    private fun installedPackageIds(): List<String> = packageIds().filter { packageState(it) != "missing" }\n\n    private fun packageState(packageId: String): String {
+    private fun installedPackageIds(): List<String> = packageIds().filter { packageState(it) != "missing" }
+
+    private fun packageState(packageId: String): String {
         val installed = run(arrayOf("pm", "list", "packages", "--user", "0", packageId))
         if (!hasPackage(installed, packageId)) return "missing"
         val disabled = run(arrayOf("pm", "list", "packages", "-d", "--user", "0", packageId))
