@@ -52,6 +52,7 @@ jobs:
         run: gradle :app:assembleDebug --no-daemon --stacktrace -PversionName="$VERSION" -PversionCode="$VERSION_CODE"
       - name: Sign APK with permanent key
         env:
+          VERSION: ${{ inputs.version }}
           KEYSTORE_B64: ${{ secrets.UPDATEKEEPER_KEYSTORE }}
           KEYSTORE_PASSWORD: ${{ secrets.UPDATEKEEPER_KEYSTORE_PASSWORD }}
         run: |
