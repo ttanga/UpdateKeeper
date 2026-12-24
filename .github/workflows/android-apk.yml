@@ -1,9 +1,6 @@
 name: Build Android APK
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
     inputs:
       version:
@@ -28,7 +25,6 @@ jobs:
           distribution: temurin
           java-version: '17'
       - name: Validate release version
-        if: github.event_name == 'workflow_dispatch'
         env:
           VERSION: ${{ inputs.version }}
         run: |
@@ -49,18 +45,12 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.13'
-      - name: Assemble installable debug APK
+      - name: Assemble installable APK
         env:
           VERSION: ${{ inputs.version }}
           VERSION_CODE: ${{ github.run_number }}
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
-            gradle :app:assembleDebug --no-daemon --stacktrace -PversionName="$VERSION" -PversionCode="$VERSION_CODE"
-          else
-            gradle :app:assembleDebug --no-daemon --stacktrace
-          fi
-      - name: Sign release APK with permanent key
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        run: gradle :app:assembleDebug --no-daemon --stacktrace -PversionName="$VERSION" -PversionCode="$VERSION_CODE"
+      - name: Sign APK with permanent key
         env:
           KEYSTORE_B64: ${{ secrets.UPDATEKEEPER_KEYSTORE }}
           KEYSTORE_PASSWORD: ${{ secrets.UPDATEKEEPER_KEYSTORE_PASSWORD }}
@@ -73,17 +63,16 @@ jobs:
           printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE"
           SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           SIGNER="$SDK_ROOT/build-tools/36.0.0/apksigner"
-          "$SIGNER" sign --ks "$KEYSTORE" --ks-key-alias updatekeeper --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEYSTORE_PASSWORD --out "UpdateKeeper-${{ inputs.version }}.apk" app/build/outputs/apk/debug/app-debug.apk
-          "$SIGNER" verify --verbose --print-certs "UpdateKeeper-${{ inputs.version }}.apk"
+          "$SIGNER" sign --ks "$KEYSTORE" --ks-key-alias updatekeeper --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEYSTORE_PASSWORD --out "UpdateKeeper-$VERSION.apk" app/build/outputs/apk/debug/app-debug.apk
+          "$SIGNER" verify --verbose --print-certs "UpdateKeeper-$VERSION.apk"
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: UpdateKeeper-${{ github.event_name == 'workflow_dispatch' && inputs.version || format('build-{0}', github.run_number) }}
-          path: ${{ github.event_name == 'workflow_dispatch' && format('UpdateKeeper-{0}.apk', inputs.version) || 'app/build/outputs/apk/debug/app-debug.apk' }}
+          name: UpdateKeeper-${{ inputs.version }}
+          path: UpdateKeeper-${{ inputs.version }}.apk
           if-no-files-found: error
           retention-days: 30
       - name: Publish versioned GitHub Release
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
