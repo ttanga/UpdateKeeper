@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (for example 1.2.0)"
+        required: true
+        type: string
+        default: "1.0.0"
 
 permissions:
   contents: read
@@ -21,6 +27,15 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Validate release version
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Version must look like 1.2.0 or 1.2.0-rc1"
+            exit 1
+          fi
       - name: Install Android SDK
         run: |
           SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
@@ -31,9 +46,17 @@ jobs:
         with:
           gradle-version: '8.13'
       - name: Assemble installable debug APK
-        run: gradle :app:assembleDebug --no-daemon --stacktrace
-      - name: Sign APK with permanent key
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          VERSION: ${{ inputs.version }}
+          VERSION_CODE: ${{ github.run_number }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            gradle :app:assembleDebug --no-daemon --stacktrace -PversionName="$VERSION" -PversionCode="$VERSION_CODE"
+          else
+            gradle :app:assembleDebug --no-daemon --stacktrace
+          fi
+      - name: Sign release APK with permanent key
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         env:
           KEYSTORE_B64: ${{ secrets.UPDATEKEEPER_KEYSTORE }}
           KEYSTORE_PASSWORD: ${{ secrets.UPDATEKEEPER_KEYSTORE_PASSWORD }}
@@ -46,19 +69,24 @@ jobs:
           printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE"
           SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           SIGNER="$SDK_ROOT/build-tools/36.0.0/apksigner"
-          "$SIGNER" sign --ks "$KEYSTORE" --ks-key-alias updatekeeper --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEYSTORE_PASSWORD --out UpdateKeeper.apk app/build/outputs/apk/debug/app-debug.apk
-          "$SIGNER" verify --verbose --print-certs UpdateKeeper.apk
-      - name: Upload APK
+          "$SIGNER" sign --ks "$KEYSTORE" --ks-key-alias updatekeeper --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEYSTORE_PASSWORD --out "UpdateKeeper-${{ inputs.version }}.apk" app/build/outputs/apk/debug/app-debug.apk
+          "$SIGNER" verify --verbose --print-certs "UpdateKeeper-${{ inputs.version }}.apk"
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: UpdateKeeper-debug-apk
-          path: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'UpdateKeeper.apk' || 'app/build/outputs/apk/debug/app-debug.apk' }}
+          name: UpdateKeeper-${{ github.event_name == 'workflow_dispatch' && inputs.version || format('build-{0}', github.run_number) }}
+          path: ${{ github.event_name == 'workflow_dispatch' && format('UpdateKeeper-{0}.apk', inputs.version) || 'app/build/outputs/apk/debug/app-debug.apk' }}
           if-no-files-found: error
           retention-days: 30
-      - name: Publish APK to GitHub Releases
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+      - name: Publish versioned GitHub Release
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
         run: |
-          TAG="build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
-          gh release create "$TAG" UpdateKeeper.apk --target "$GITHUB_SHA" --title "UpdateKeeper build ${GITHUB_RUN_NUMBER}" --notes "APK signed with the permanent UpdateKeeper key." --latest
+          TAG="v$VERSION"
+          gh release create "$TAG" "UpdateKeeper-$VERSION.apk" \
+            --target "$GITHUB_SHA" \
+            --title "UpdateKeeper $VERSION" \
+            --notes "UpdateKeeper Android APK release $VERSION. Signed with the permanent UpdateKeeper release key." \
+            --latest
