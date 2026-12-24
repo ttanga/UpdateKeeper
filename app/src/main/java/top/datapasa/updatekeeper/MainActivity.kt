@@ -1,7 +1,6 @@
 package top.datapasa.updatekeeper
 
 import android.content.ComponentName
-import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.Bundle
@@ -40,17 +39,25 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import rikka.shizuku.Shizuku
 
-private data class Values(
-    val play: String = "unknown",
-    val factory: String = "unknown",
+private data class KeeperState(
+    val packages: Map<String, String> = emptyMap(),
     val ota: String = "unknown",
     val sessions: String = "Не проверено",
     val reason: String = "Не определена"
 )
 
+private data class PackageOption(val title: String, val packageId: String)
+
+private val PACKAGE_OPTIONS = listOf(
+    PackageOption("Google Play Store", "com.android.vending"),
+    PackageOption("Factory OTA", "com.google.android.factoryota"),
+    PackageOption("Samsung FOTA Agent", "com.wssyncmldm"),
+    PackageOption("Samsung Software Update Agent", "com.sec.android.soagent")
+)
+
 class MainActivity : ComponentActivity() {
 
-    private var values by mutableStateOf(Values())
+    private var state by mutableStateOf(KeeperState())
     private var connectionText by mutableStateOf("Проверяем Shizuku…")
     private var connected by mutableStateOf(false)
     private var busy by mutableStateOf(false)
@@ -59,11 +66,13 @@ class MainActivity : ComponentActivity() {
     private var privileged: IControlService? = null
     private var binding = false
 
+    private val savedState by lazy { getSharedPreferences("updatekeeper", MODE_PRIVATE) }
+
     private val serviceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(packageName, PrivilegedService::class.java.name))
             .daemon(false)
             .processNameSuffix("updatekeeper")
-            .version(2)
+            .version(3)
             .debuggable(false)
     }
 
@@ -99,12 +108,13 @@ class MainActivity : ComponentActivity() {
         Shizuku.addRequestPermissionResultListener(permissionListener)
         setContent {
             MaterialTheme {
-                Content(
-                    values = values,
+                KeeperContent(
+                    state = state,
                     connection = connectionText,
                     connected = connected,
                     busy = busy,
                     message = message,
+                    hasSnapshot = savedState.contains("pre_restrict_snapshot"),
                     confirmation = confirmation,
                     onConnect = { checkConnection(true) },
                     onRefresh = { refresh() },
@@ -132,7 +142,7 @@ class MainActivity : ComponentActivity() {
         connected = false
         binding = false
         connectionText = reason
-        values = Values()
+        state = KeeperState()
     }
 
     private fun checkConnection(requestPermission: Boolean) {
@@ -164,9 +174,7 @@ class MainActivity : ComponentActivity() {
 
     private fun refresh() = execute("read")
 
-    private fun perform(action: String) = execute(action)
-
-    private fun execute(action: String) {
+    private fun perform(action: String) {
         val service = privileged ?: run {
             checkConnection(true)
             return
@@ -176,24 +184,38 @@ class MainActivity : ComponentActivity() {
         message = ""
         lifecycleScope.launch {
             try {
-                val raw = withContext(Dispatchers.IO) { service.execute(action) }
-                val json = JSONObject(raw)
-                if (json.has("play") && json.has("factory") && json.has("ota")) {
-                    values = Values(
-                        play = json.getString("play"),
-                        factory = json.getString("factory"),
-                        ota = json.getString("ota"),
-                        sessions = json.optJSONObject("mainline")?.optString("sessions") ?: "Не проверено",
-                        reason = json.optJSONObject("mainline")?.optString("reason") ?: "Не определена"
-                    )
+                var actualAction = action
+                if (action == "restrict" && !savedState.contains("pre_restrict_snapshot")) {
+                    val before = withContext(Dispatchers.IO) { service.execute("read") }
+                    val snapshot = JSONObject(before)
+                    if (snapshot.has("packages") && snapshot.has("ota")) {
+                        savedState.edit().putString("pre_restrict_snapshot", snapshot.toString()).apply()
+                    }
                 }
-                val error = json.optString("error", "")
-                message = if (error.isNotEmpty()) {
-                    "Не все операции выполнены: " + error
-                } else if (action == "read") {
-                    ""
+                if (action == "restore_saved") {
+                    val snapshot = savedState.getString("pre_restrict_snapshot", null)
+                    if (snapshot.isNullOrBlank()) {
+                        throw IllegalStateException("Нет сохранённого состояния до ограничения обновлений")
+                    }
+                    actualAction = "restore|$snapshot"
+                }
+                val raw = withContext(Dispatchers.IO) { service.execute(actualAction) }
+                consumeResult(raw)
+                val result = JSONObject(raw)
+                val error = result.optString("error", "")
+                if (error.isNotEmpty()) {
+                    message = "Не все операции выполнены: $error"
                 } else {
-                    "Изменения применены и проверены"
+                    when (action) {
+                        "read" -> message = ""
+                        "restore_saved" -> {
+                            savedState.edit().remove("pre_restrict_snapshot").apply()
+                            message = "Предыдущее состояние восстановлено и проверено"
+                        }
+                        "restrict" -> message = "Поддерживаемые компоненты отключены; OTA запрещено"
+                        "defaults" -> message = "Системные значения по умолчанию восстановлены"
+                        else -> message = "Изменение применено и проверено"
+                    }
                 }
             } catch (e: Exception) {
                 message = "Ошибка операции: " + (e.message ?: "нет соединения")
@@ -202,6 +224,40 @@ class MainActivity : ComponentActivity() {
                 busy = false
             }
         }
+    }
+
+    private fun execute(action: String) {
+        val service = privileged ?: return
+        if (busy) return
+        busy = true
+        lifecycleScope.launch {
+            try {
+                val raw = withContext(Dispatchers.IO) { service.execute(action) }
+                consumeResult(raw)
+                val error = JSONObject(raw).optString("error", "")
+                if (error.isNotEmpty()) message = "Ошибка чтения: $error"
+            } catch (e: Exception) {
+                message = "Ошибка чтения: " + (e.message ?: "нет соединения")
+                if (!Shizuku.pingBinder()) disconnected("Shizuku остановлен")
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    private fun consumeResult(raw: String) {
+        val json = JSONObject(raw)
+        val packageJson = json.optJSONObject("packages") ?: JSONObject()
+        val packageStates = PACKAGE_OPTIONS.associate { option ->
+            option.packageId to packageJson.optString(option.packageId, "missing")
+        }
+        val mainline = json.optJSONObject("mainline")
+        state = KeeperState(
+            packages = packageStates,
+            ota = json.optString("ota", "unknown"),
+            sessions = mainline?.optString("sessions") ?: "Не проверено",
+            reason = mainline?.optString("reason") ?: "Не определена"
+        )
     }
 
     override fun onDestroy() {
@@ -217,12 +273,13 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun Content(
-    values: Values,
+private fun KeeperContent(
+    state: KeeperState,
     connection: String,
     connected: Boolean,
     busy: Boolean,
     message: String,
+    hasSnapshot: Boolean,
     confirmation: String?,
     onConnect: () -> Unit,
     onRefresh: () -> Unit,
@@ -234,15 +291,12 @@ private fun Content(
     val canUse = connected && !busy
     Scaffold { padding ->
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .verticalScroll(rememberScrollState())
-                .padding(20.dp),
+            modifier = Modifier.fillMaxSize().padding(padding)
+                .verticalScroll(rememberScrollState()).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Text("UpdateKeeper", style = MaterialTheme.typography.headlineMedium)
-            Text("Управление обновлениями Android через Shizuku", style = MaterialTheme.typography.bodyMedium)
+            Text("Управление системными обновлениями через Shizuku", style = MaterialTheme.typography.bodyMedium)
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp)) {
                     Text(connection, style = MaterialTheme.typography.titleMedium)
@@ -253,75 +307,82 @@ private fun Content(
                     }
                 }
             }
+
+            Text("Компоненты обновления", style = MaterialTheme.typography.titleLarge)
+            val visiblePackages = PACKAGE_OPTIONS.filter { state.packages[it.packageId] != "missing" }
+            if (visiblePackages.isEmpty()) {
+                Text("Состояние пакетов ещё не получено или поддерживаемые компоненты не обнаружены.")
+            }
+            visiblePackages.forEach { option ->
+                SettingToggle(
+                    title = option.title,
+                    description = option.packageId,
+                    state = state.packages[option.packageId] ?: "unknown",
+                    enabled = canUse,
+                    onChecked = { enabled ->
+                        onAction("set|${option.packageId}|${if (enabled) "enabled" else "disabled"}")
+                    }
+                )
+            }
+
             SettingToggle(
-                "Google Play Store",
-                "com.android.vending",
-                values.play,
-                canUse,
-                onAction,
-                "play_on",
-                "play_off"
-            )
-            SettingToggle(
-                "Factory OTA",
-                "com.google.android.factoryota",
-                values.factory,
-                canUse,
-                onAction,
-                "factory_on",
-                "factory_off"
-            )
-            SettingToggle(
-                "Автоматическое OTA",
-                "Настройка разработчика: ota_disable_automatic_update",
-                when (values.ota) {
-                    "1" -> "disabled"
+                title = "Автоматическое OTA",
+                description = "global ota_disable_automatic_update",
+                state = when (state.ota) {
                     "0" -> "enabled"
+                    "1" -> "disabled"
                     "null" -> "system"
                     else -> "unknown"
                 },
-                canUse,
-                onAction,
-                "ota_on",
-                "ota_off"
+                enabled = canUse,
+                onChecked = { enabled -> onAction("ota|${if (enabled) "enabled" else "disabled"}") }
             )
-            MainlineInfo(values)
+
+            MainlineInfo(state)
             HorizontalDivider()
             Button(
                 onClick = { onAsk("restrict") },
                 enabled = canUse,
                 modifier = Modifier.fillMaxWidth()
-            ) { Text("Ограничить все обновления") }
+            ) { Text("Отключить все найденные компоненты") }
             OutlinedButton(
-                onClick = { onAsk("restore") },
+                onClick = { onAsk("restore_saved") },
+                enabled = canUse && hasSnapshot,
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("Восстановить состояние до отключения") }
+            OutlinedButton(
+                onClick = { onAsk("defaults") },
                 enabled = canUse,
                 modifier = Modifier.fillMaxWidth()
-            ) { Text("Восстановить системные значения") }
+            ) { Text("Сбросить к системным значениям") }
+
             if (message.isNotBlank()) {
-                Text(message, color = MaterialTheme.colorScheme.error)
+                Text(message, color = if (message.startsWith("Ошибка") || message.startsWith("Не все")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
             }
             Text(
-                "Отключение трёх настроек не гарантирует блокировку Google Play System Update (Mainline). " +
+                "Галочка означает, что соответствующая функция включена. Отключённый пакет или запрещённое автоматическое OTA отображаются без галочки. " +
+                    "Наличие Mainline-сессий и его метаданных не позволяет гарантировать блокировку всех механизмов обновления. " +
                     "После перезагрузки Shizuku без root обычно нужно запускать заново.",
                 style = MaterialTheme.typography.bodySmall
             )
         }
     }
+
     if (confirmation != null) {
+        val title = when (confirmation) {
+            "restrict" -> "Отключить обновления?"
+            "restore_saved" -> "Восстановить предыдущее состояние?"
+            else -> "Сбросить к системным значениям?"
+        }
+        val body = when (confirmation) {
+            "restrict" -> "Будут отключены все обнаруженные поддерживаемые компоненты Google и Samsung, а автоматическое OTA будет запрещено. Перед этим текущее состояние будет сохранено."
+            "restore_saved" -> "Будут восстановлены состояния пакетов и OTA, сохранённые непосредственно перед последним массовым отключением."
+            else -> "Для поддерживаемых пакетов будут сброшены пользовательские overrides, а настройка OTA будет удалена. Это системные значения по умолчанию, не снимок предыдущего состояния."
+        }
         AlertDialog(
             onDismissRequest = onDismiss,
-            title = { Text(if (confirmation == "restore") "Восстановить настройки?" else "Ограничить обновления?") },
-            text = {
-                Text(
-                    if (confirmation == "restore") {
-                        "Состояние пакетов будет сброшено к системному значению по умолчанию, " +
-                            "а пользовательская настройка OTA удалена. Это не сброс телефона."
-                    } else {
-                        "Google Play Store и Factory OTA будут отключены, автоматическое OTA — запрещено. " +
-                            "Mainline может продолжить обновляться."
-                    }
-                )
-            },
+            title = { Text(title) },
+            text = { Text(body) },
             confirmButton = { Button(onClick = onConfirm) { Text("Применить") } },
             dismissButton = { OutlinedButton(onClick = onDismiss) { Text("Отмена") } }
         )
@@ -334,24 +395,19 @@ private fun SettingToggle(
     description: String,
     state: String,
     enabled: Boolean,
-    onAction: (String) -> Unit,
-    enableAction: String,
-    disableAction: String
+    onChecked: (Boolean) -> Unit
 ) {
-    val missing = state == "missing"
     val checked = state == "enabled" || state == "system"
     val label = when (state) {
         "enabled" -> "Включено"
         "disabled" -> "Отключено"
-        "missing" -> "Пакет отсутствует"
-        "system" -> "Системное значение (не переопределено)"
-        else -> "Состояние неизвестно"
+        "system" -> "Системное значение (переопределение отсутствует)"
+        "unknown" -> "Состояние неизвестно"
+        else -> state
     }
     Card(modifier = Modifier.fillMaxWidth()) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Column(Modifier.weight(1f)) {
@@ -362,17 +418,15 @@ private fun SettingToggle(
             }
             Switch(
                 checked = checked,
-                onCheckedChange = { turnOn ->
-                    onAction(if (turnOn) enableAction else disableAction)
-                },
-                enabled = enabled && !missing && state != "unknown"
+                onCheckedChange = onChecked,
+                enabled = enabled && state != "unknown"
             )
         }
     }
 }
 
 @Composable
-private fun MainlineInfo(values: Values) {
+private fun MainlineInfo(state: KeeperState) {
     val context = androidx.compose.ui.platform.LocalContext.current
     var uptime by androidx.compose.runtime.remember { mutableStateOf(android.os.SystemClock.elapsedRealtime()) }
     androidx.compose.runtime.LaunchedEffect(Unit) {
@@ -381,7 +435,8 @@ private fun MainlineInfo(values: Values) {
             kotlinx.coroutines.delay(60000)
         }
     }
-    val boot = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(System.currentTimeMillis() - uptime))
+    val boot = java.text.DateFormat.getDateTimeInstance()
+        .format(java.util.Date(System.currentTimeMillis() - uptime))
     val version = try {
         context.packageManager.getPackageInfo("com.google.android.modulemetadata", 0).versionName.orEmpty()
     } catch (_: Exception) { "" }
@@ -391,11 +446,14 @@ private fun MainlineInfo(values: Values) {
             Text("Google Play System Update (Mainline)", style = MaterialTheme.typography.titleMedium)
             Text("Дата по метаданным: $date")
             Text("Версия метаданных: ${version.ifBlank { "Недоступна" }}")
-            Text("Готовые системные сессии: ${values.sessions}")
+            Text("Готовые системные сессии: ${state.sessions}")
             Text("Последняя загрузка (расчёт): $boot")
             Text("Время работы: ${uptime / 86400000} д. ${uptime / 3600000 % 24} ч. ${uptime / 60000 % 60} мин.")
-            Text("Причина загрузки: ${values.reason}")
-            Text("Готовые сессии могут относиться не только к Mainline. Их отсутствие не гарантирует отсутствие будущих обновлений.", style = MaterialTheme.typography.bodySmall)
+            Text("Причина загрузки: ${state.reason}")
+            Text(
+                "Готовые сессии могут относиться не только к Mainline. Их отсутствие не гарантирует отсутствие будущих обновлений.",
+                style = MaterialTheme.typography.bodySmall
+            )
         }
     }
 }
