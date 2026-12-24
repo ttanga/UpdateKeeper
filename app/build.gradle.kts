@@ -12,8 +12,8 @@ android {
         applicationId = "top.datapasa.updatekeeper"
         minSdk = 30
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = providers.gradleProperty("versionCode").orNull?.toInt() ?: 1
+        versionName = providers.gradleProperty("versionName").orNull ?: "1.0.0"
     }
 
     buildTypes {
